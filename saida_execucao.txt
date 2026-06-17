@@ -1,0 +1,10 @@
+Semaforo na cor: VERDE
+Semaforo na cor: AMARELO
+Semaforo na cor: VERMELHO
+Semaforo na cor: VERDE
+Semaforo na cor: AMARELO
+Semaforo na cor: VERMELHO
+Semaforo na cor: VERDE
+Semaforo na cor: AMARELO
+Semaforo na cor: VERMELHO
+Simulacao encerrada.

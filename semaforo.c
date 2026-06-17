@@ -10,16 +10,25 @@ typedef enum {
     ENCERRADO
 } Cor;
 
+#define TAMANHO_FILA_CORES 16
+
 typedef struct {
-    Cor cor_atual;
-    bool houve_mudanca;
+    /*
+     * Fila circular usada para nao perder mudancas de cor quando o produtor
+     * publica eventos antes de o painel consumir o anterior.
+     */
+    Cor fila_cores[TAMANHO_FILA_CORES];
+    int inicio_fila;
+    int quantidade_cores;
     CRITICAL_SECTION lock;
-    CONDITION_VARIABLE condicao;
+    CONDITION_VARIABLE condicao_tem_dados;
+    CONDITION_VARIABLE condicao_tem_espaco;
 } Semaforo;
 
 typedef struct {
     Semaforo *semaforo;
     int tempo_verde;
+    DWORD tempo_amarelo_ms;
     int tempo_vermelho;
     int ciclos;
 } Configuracao;
@@ -29,10 +38,11 @@ typedef struct {
  * O mutex protege o estado do semaforo e a condicao faz o papel de wait/notify.
  */
 void inicializar_semaforo(Semaforo *semaforo) {
-    semaforo->cor_atual = VERMELHO;
-    semaforo->houve_mudanca = false;
+    semaforo->inicio_fila = 0;
+    semaforo->quantidade_cores = 0;
     InitializeCriticalSection(&semaforo->lock);
-    InitializeConditionVariable(&semaforo->condicao);
+    InitializeConditionVariable(&semaforo->condicao_tem_dados);
+    InitializeConditionVariable(&semaforo->condicao_tem_espaco);
 }
 
 /*
@@ -48,9 +58,25 @@ void destruir_semaforo(Semaforo *semaforo) {
  */
 void notify(Semaforo *semaforo, Cor nova_cor) {
     EnterCriticalSection(&semaforo->lock);
-    semaforo->cor_atual = nova_cor;
-    semaforo->houve_mudanca = true;
-    WakeConditionVariable(&semaforo->condicao);
+
+    /*
+     * Se a fila encher, o produtor espera ate que o consumidor libere espaco.
+     */
+    while (semaforo->quantidade_cores == TAMANHO_FILA_CORES) {
+        SleepConditionVariableCS(&semaforo->condicao_tem_espaco, &semaforo->lock, INFINITE);
+    }
+
+    /*
+     * O novo estado entra no fim logico da fila circular.
+     */
+    int fim_fila = (semaforo->inicio_fila + semaforo->quantidade_cores) % TAMANHO_FILA_CORES;
+    semaforo->fila_cores[fim_fila] = nova_cor;
+    semaforo->quantidade_cores++;
+
+    /*
+     * Avisa que agora existe pelo menos um evento disponivel para consumo.
+     */
+    WakeConditionVariable(&semaforo->condicao_tem_dados);
     LeaveCriticalSection(&semaforo->lock);
 }
 
@@ -61,12 +87,24 @@ void notify(Semaforo *semaforo, Cor nova_cor) {
 Cor wait(Semaforo *semaforo) {
     EnterCriticalSection(&semaforo->lock);
 
-    while (!semaforo->houve_mudanca) {
-        SleepConditionVariableCS(&semaforo->condicao, &semaforo->lock, INFINITE);
+    /*
+     * O painel dorme enquanto nao houver nenhuma mudanca de cor na fila.
+     */
+    while (semaforo->quantidade_cores == 0) {
+        SleepConditionVariableCS(&semaforo->condicao_tem_dados, &semaforo->lock, INFINITE);
     }
 
-    semaforo->houve_mudanca = false;
-    Cor cor = semaforo->cor_atual;
+    /*
+     * Consome o evento mais antigo para preservar a ordem das transicoes.
+     */
+    Cor cor = semaforo->fila_cores[semaforo->inicio_fila];
+    semaforo->inicio_fila = (semaforo->inicio_fila + 1) % TAMANHO_FILA_CORES;
+    semaforo->quantidade_cores--;
+
+    /*
+     * Depois de consumir, pode haver espaco para o produtor continuar.
+     */
+    WakeConditionVariable(&semaforo->condicao_tem_espaco);
     LeaveCriticalSection(&semaforo->lock);
     return cor;
 }
@@ -96,12 +134,15 @@ const char *nome_da_cor(Cor cor) {
 DWORD WINAPI controlador(LPVOID argumento) {
     Configuracao *config = (Configuracao *)argumento;
 
+    /*
+     * Cada iteracao publica as tres fases do semaforo com seus respectivos tempos.
+     */
     for (int i = 0; i < config->ciclos; i++) {
         notify(config->semaforo, VERDE);
         Sleep(config->tempo_verde * 1000U);
 
         notify(config->semaforo, AMARELO);
-        Sleep(1500U);
+        Sleep(config->tempo_amarelo_ms);
 
         notify(config->semaforo, VERMELHO);
         Sleep(config->tempo_vermelho * 1000U);
@@ -136,10 +177,14 @@ int main(void) {
     HANDLE thread_controlador;
     HANDLE thread_painel;
 
+    /*
+     * Valores menores deixam a simulacao rapida para testes.
+     */
     Configuracao config = {
         .semaforo = &semaforo,
-        .tempo_verde = 5,
-        .tempo_vermelho = 4,
+        .tempo_verde = 1,
+        .tempo_amarelo_ms = 500,
+        .tempo_vermelho = 1,
         .ciclos = 3
     };
 
@@ -148,6 +193,10 @@ int main(void) {
      */
     inicializar_semaforo(&semaforo);
 
+    /*
+     * O painel comeca primeiro para garantir que ja exista um consumidor
+     * pronto para receber os eventos produzidos pela thread controladora.
+     */
     thread_painel = CreateThread(NULL, 0, painel, &semaforo, 0, NULL);
     if (thread_painel == NULL) {
         fprintf(stderr, "Erro ao criar a thread do painel.\n");
